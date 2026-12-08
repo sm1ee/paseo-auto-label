@@ -20,6 +20,8 @@ export type DirectoryEvent =
 export interface LabelHost {
   store: OwnershipStore;
   load(onEvent: (event: DirectoryEvent) => void, onError: () => void): Promise<{ agents: AgentMetadata[]; workspaces: WorkspaceMetadata[] }>;
+  /** Re-lists the directory without subscribing, to recover updates the live subscription missed. */
+  snapshot?(): Promise<{ agents: AgentMetadata[]; workspaces: WorkspaceMetadata[] }>;
   assign(workspaceId: string, label: Label, assigned: boolean): Promise<string[]>;
   close(): Promise<void>;
 }
@@ -159,11 +161,12 @@ export async function openLocalHost(configuredHome: string, parentPid = process.
     if (info?.serverId !== lock.serverId) throw new Error("The connected daemon does not match this host.");
     if (info.features?.workspaceLabels !== true) throw new Error("This host does not support workspace labels. Update Paseo.");
     const paseo = createPaseoApi(driver);
+    const agentsOptions = { filter: { includeArchived: false }, sort: [{ key: "created_at" as const, direction: "asc" as const }], page: { limit: 200 } };
+    const workspaceOptions = { sort: [{ key: "name" as const, direction: "asc" as const }], page: { limit: 200 } };
     return {
       store: new FileOwnershipStore(join(directory, "ownership.json"), lock.serverId),
       async load(onEvent, onError) {
         cleanup.push(driver.subscribeConnectionStatus((state) => { if (!closed && state.status === "disconnected") onError(); }));
-        const agentsOptions = { filter: { includeArchived: false }, sort: [{ key: "created_at" as const, direction: "asc" as const }], page: { limit: 200 } };
         const firstAgents = await paseo.agents.list({ ...agentsOptions, subscribe: {} });
         cleanup.push(() => firstAgents.subscription.release());
         cleanup.push(firstAgents.subscription.subscribe({
@@ -176,7 +179,6 @@ export async function openLocalHost(configuredHome: string, parentPid = process.
           error: onError,
         }));
         const agents = await collectPages(firstAgents, (cursor) => paseo.agents.list({ ...agentsOptions, page: { limit: 200, cursor } }));
-        const workspaceOptions = { sort: [{ key: "name" as const, direction: "asc" as const }], page: { limit: 200 } };
         const firstWorkspaces = await paseo.workspaces.list({ ...workspaceOptions, subscribe: {} });
         cleanup.push(() => firstWorkspaces.subscription.release());
         cleanup.push(firstWorkspaces.subscription.subscribe({
@@ -189,6 +191,11 @@ export async function openLocalHost(configuredHome: string, parentPid = process.
           error: onError,
         }));
         const workspaces = await collectPages(firstWorkspaces, (cursor) => paseo.workspaces.list({ ...workspaceOptions, page: { limit: 200, cursor } }));
+        return { agents: agents.map(({ agent }) => agentMetadata(agent)), workspaces: workspaces.map(workspaceMetadata) };
+      },
+      async snapshot() {
+        const agents = await collectPages(await paseo.agents.list(agentsOptions), (cursor) => paseo.agents.list({ ...agentsOptions, page: { limit: 200, cursor } }));
+        const workspaces = await collectPages(await paseo.workspaces.list(workspaceOptions), (cursor) => paseo.workspaces.list({ ...workspaceOptions, page: { limit: 200, cursor } }));
         return { agents: agents.map(({ agent }) => agentMetadata(agent)), workspaces: workspaces.map(workspaceMetadata) };
       },
       async assign(workspaceId, label, assigned) {

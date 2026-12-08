@@ -1,7 +1,7 @@
 {
   "name": "paseo-auto-label",
   "private": true,
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Show each Paseo workspace's provider, model, and effort as automatic labels.",
   "license": "MIT",
   "author": "sm1ee",

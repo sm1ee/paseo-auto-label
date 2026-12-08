@@ -3,6 +3,10 @@ import { agentFingerprint, labelKey, labelsForWorkspace, type AgentMetadata, typ
 import { openLocalHost, type DirectoryEvent, type LabelHost } from "./host";
 import type { Ownership } from "./store";
 
+/** Paseo 0.20 can drop workspace_update frames for new workspaces, so the directory is re-listed periodically. */
+export const RESYNC_INTERVAL_MS = 5 * 60_000;
+const UNKNOWN_WORKSPACE_DELAY_MS = 2_000;
+
 export class AutoLabelService {
   private preferences: Preferences = { enabled: true, includeSubagents: false, daemonHome: "" };
   private host?: LabelHost;
@@ -12,6 +16,8 @@ export class AutoLabelService {
   private pending = new Set<string>();
   private timer?: ReturnType<typeof setTimeout>;
   private retry?: ReturnType<typeof setTimeout>;
+  private resyncTimer?: ReturnType<typeof setTimeout>;
+  private resyncing?: Promise<void>;
   private control: Promise<void> = Promise.resolve();
   private pumping?: Promise<void>;
   private generation = 0;
@@ -23,7 +29,7 @@ export class AutoLabelService {
   private changes = 0;
   private lastSyncedAt: string | null = null;
 
-  constructor(private readonly connect: (home: string) => Promise<LabelHost> = openLocalHost) {}
+  constructor(private readonly connect: (home: string) => Promise<LabelHost> = openLocalHost, private readonly resyncIntervalMs = RESYNC_INTERVAL_MS) {}
 
   async configure(preferences: Preferences): Promise<void> {
     if (this.stopped) return;
@@ -50,6 +56,7 @@ export class AutoLabelService {
     this.pending.clear();
     if (this.retry) { clearTimeout(this.retry); this.retry = undefined; }
     if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
+    if (this.resyncTimer) { clearTimeout(this.resyncTimer); this.resyncTimer = undefined; }
     this.control = this.control.catch(() => {}).then(async () => {
       const old = this.host;
       this.host = undefined;
@@ -86,6 +93,7 @@ export class AutoLabelService {
         this.error = null;
         this.phase = this.preferences.enabled ? "watching" : "paused";
         this.enqueueAll();
+        this.scheduleResync(this.resyncIntervalMs);
       } catch (error) {
         await host?.close().catch(() => {});
         if (generation !== this.generation || this.stopped) return;
@@ -115,6 +123,7 @@ export class AutoLabelService {
       if (previous && agentFingerprint(previous) === agentFingerprint(event.agent)) return;
       if (previous?.workspaceId) this.enqueue(previous.workspaceId);
       if (event.agent.workspaceId) this.enqueue(event.agent.workspaceId);
+      if (event.agent.workspaceId && !this.workspaces.has(event.agent.workspaceId)) this.scheduleResync(UNKNOWN_WORKSPACE_DELAY_MS);
     } else if (event.kind === "remove-agent") {
       const previous = this.agents.get(event.id);
       this.agents.delete(event.id);
@@ -127,6 +136,43 @@ export class AutoLabelService {
       this.workspaces.delete(event.id);
       this.pending.delete(event.id);
     }
+  }
+
+  private scheduleResync(delay: number): void {
+    if (this.stopped || !this.host?.snapshot) return;
+    if (this.resyncTimer) {
+      if (delay >= this.resyncIntervalMs) return;
+      clearTimeout(this.resyncTimer);
+    }
+    const generation = this.generation;
+    this.resyncTimer = setTimeout(() => {
+      this.resyncTimer = undefined;
+      if (generation !== this.generation) return;
+      void this.resync().finally(() => { if (generation === this.generation) this.scheduleResync(this.resyncIntervalMs); });
+    }, delay);
+  }
+
+  /** Diffs a fresh directory listing against the live view and feeds the differences through the normal event path. */
+  async resync(): Promise<void> {
+    if (this.resyncing) return this.resyncing;
+    const host = this.host;
+    const generation = this.generation;
+    if (!host?.snapshot || this.phase === "error") return;
+    this.resyncing = (async () => {
+      try {
+        const snapshot = await host.snapshot!();
+        if (this.stopped || generation !== this.generation || this.host !== host) return;
+        const agents = new Set(snapshot.agents.map(({ id }) => id));
+        const workspaces = new Set(snapshot.workspaces.map(({ id }) => id));
+        for (const workspace of snapshot.workspaces) this.changed({ kind: "workspace", workspace });
+        for (const agent of snapshot.agents) this.changed({ kind: "agent", agent });
+        for (const id of [...this.agents.keys()]) if (!agents.has(id)) this.changed({ kind: "remove-agent", id });
+        for (const id of [...this.workspaces.keys()]) if (!workspaces.has(id)) this.changed({ kind: "remove-workspace", id });
+      } catch {
+        // A dead connection is reported through the subscription error path; the next resync retries.
+      } finally { this.resyncing = undefined; }
+    })();
+    return this.resyncing;
   }
 
   private desired(workspaceId: string): Label[] {
@@ -274,6 +320,7 @@ export class AutoLabelService {
     this.clearing = false;
     if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
     if (this.retry) { clearTimeout(this.retry); this.retry = undefined; }
+    if (this.resyncTimer) { clearTimeout(this.resyncTimer); this.resyncTimer = undefined; }
     const host = this.host;
     this.host = undefined;
     await host?.close();
@@ -290,6 +337,7 @@ export class AutoLabelService {
     this.pending.clear();
     if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
     if (this.retry) { clearTimeout(this.retry); this.retry = undefined; }
+    if (this.resyncTimer) { clearTimeout(this.resyncTimer); this.resyncTimer = undefined; }
     await this.host?.close();
     await this.control;
     await this.pumping;
